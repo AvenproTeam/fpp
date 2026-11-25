@@ -37,6 +37,7 @@
 #include "channeloutputthread.h"
 #include "e131bridge.h"
 #include "fpp.h"
+#include "../settings.h"
 
 #define ARTNET_HEADER_LENGTH 18
 #define ARTNET_SYNC_PACKET_LENGTH 14
@@ -96,6 +97,11 @@ ArtNetOutputData::ArtNetOutputData(const Json::Value& config) :
     ArtNetSyncAddress.sin_family = AF_INET;
     ArtNetSyncAddress.sin_port = htons(ARTNET_DEST_PORT);
     ArtNetSyncAddress.sin_addr.s_addr = inet_addr("255.255.255.255");
+
+    // Avenpro: FPP enviaba un ArtSync broadcast cada frame sin opción de
+    // desactivarlo. Con varios FPP (máster + remoto) los controladores pueden
+    // aplicar el frame con el sync del FPP equivocado. Por defecto, sin sync.
+    sendSync = getSettingInt("ArtNetSendSync", 0) != 0;
 
     universe = config["id"].asInt();
     priority = config["priority"].asInt();
@@ -180,7 +186,9 @@ static int ArtNetSocketFor(UDPOutputMessages& messages, unsigned int key) {
 void ArtNetOutputData::PrepareData(unsigned char* channelData, UDPOutputMessages& messages) {
     sequencePending = false;
     if (valid && active) {
-        ArtNetSocketFor(messages, ARTNET_SYNC_KEY);
+        if (sendSync) {
+            ArtNetSocketFor(messages, ARTNET_SYNC_KEY);
+        }
 
         int key = ARTNET_MESSAGES_KEY;
         if (type == ARTNET_TYPE_UNICAST) {
@@ -239,7 +247,7 @@ void ArtNetOutputData::PrepareData(unsigned char* channelData, UDPOutputMessages
     }
 }
 void ArtNetOutputData::PostPrepareData(unsigned char* channelData, UDPOutputMessages& msgs) {
-    if (valid && active && msgs.GetSocket(ARTNET_SYNC_KEY) != -1) {
+    if (sendSync && valid && active && msgs.GetSocket(ARTNET_SYNC_KEY) != -1) {
         for (auto msg : msgs[ARTNET_SYNC_KEY]) {
             if (msg.msg_hdr.msg_iov == &ArtNetSyncIovecs) {
                 // already added, skip

@@ -36,6 +36,7 @@
 #include "common.h"
 #include "ping.h"
 #include "SysSocket.h"
+#include "settings.h"
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
@@ -94,6 +95,47 @@ int ping(std::string target, int timeoutMs) {
     return *ret;
 }
 
+
+// ---------------------------------------------------------------------------
+// Avenpro: ping compatible con los controladores GC-6612Pro (FPGA Gowin).
+// No responden al echo estándar. Se replica byte a byte el paquete de
+// https://github.com/AvenproTeam/HA_ping_custom (ping_util.py):
+//   ID 0x0001, secuencia 1, payload "homeassistant" (13 bytes) y checksum
+//   con los dos bytes invertidos respecto al RFC 1071.
+// Solo se aplica a las IPs listadas (una por línea, '#' = comentario) en
+// <media>/config/gc6612pro_hosts. El resto de pings no cambia.
+// ---------------------------------------------------------------------------
+static const char GC_PING_PAYLOAD[] = "homeassistant";
+static constexpr int GC_PING_PAYLOAD_LEN = sizeof(GC_PING_PAYLOAD) - 1; // 13
+
+static bool isGC6612Host(const struct in_addr& addr) {
+    static std::mutex gcLock;
+    static std::set<in_addr_t> hosts;
+    static bool loaded = false;
+    std::lock_guard<std::mutex> l(gcLock);
+    if (!loaded) {
+        loaded = true;
+        std::ifstream f(FPP_DIR_CONFIG("/gc6612pro_hosts"));
+        std::string line;
+        while (std::getline(f, line)) {
+            size_t c = line.find('#');
+            if (c != std::string::npos) {
+                line = line.substr(0, c);
+            }
+            line.erase(0, line.find_first_not_of(" \t\r"));
+            line.erase(line.find_last_not_of(" \t\r") + 1);
+            if (line.empty()) {
+                continue;
+            }
+            in_addr_t a = inet_addr(line.c_str());
+            if (a != (in_addr_t)-1) {
+                hosts.insert(a);
+            }
+        }
+    }
+    return hosts.count(addr.s_addr) != 0;
+}
+
 class PingTarget {
 public:
     std::string hostname;
@@ -110,6 +152,8 @@ public:
     int period = 0;
     // in PingInfo::targets awaiting a reply or timeout; guarded by targetLock
     bool pending = false;
+    // Avenpro: paquete en formato GC-6612Pro (ver isGC6612Host)
+    bool gcMode = false;
 
     // Resolves the name on the calling thread, which can take seconds for one
     // that doesn't exist: never construct one under targetLock.  A name that
@@ -167,6 +211,12 @@ public:
         ipad >>= 16;
         ipad &= 0xFFFF;
         icp->icmp_seq = ipad; /* seq and id must be reflected */
+        if (isGC6612Host(addr)) {
+            gcMode = true;
+            icp->icmp_id = htons(1);
+            icp->icmp_seq = htons(1);
+            memcpy(outpack + ICMP_MINLEN, GC_PING_PAYLOAD, GC_PING_PAYLOAD_LEN);
+        }
     }
 };
 
@@ -341,7 +391,8 @@ public:
                             int ipadf = from.sin_addr.s_addr;
                             for (auto t : targets) {
                                 int ipad = t->to.sin_addr.s_addr;
-                                if (t->icp->icmp_seq == icp->icmp_seq && ipad == ipadf && icp->icmp_id == t->icp->icmp_id &&
+                                // Avenpro: en modo GC-6612Pro no se exige la secuencia (HA tampoco la comprueba)
+                                if ((t->gcMode || t->icp->icmp_seq == icp->icmp_seq) && ipad == ipadf && icp->icmp_id == t->icp->icmp_id &&
                                     std::find(toRemove.begin(), toRemove.end(), t) == toRemove.end()) {
                                     // (a duplicate reply read in the same pass
                                     // is not counted, or removed, twice)
@@ -494,6 +545,17 @@ public:
         sendPing(t);
     }
     void sendPing(PingTarget* target) {
+        if (target->gcMode) {
+            // Avenpro: ID y secuencia fijos (los compara el emparejado de
+            // respuestas), checksum estándar con los bytes invertidos.
+            int gcc = ICMP_MINLEN + GC_PING_PAYLOAD_LEN;
+            target->icp->icmp_id = htons(1);
+            target->icp->icmp_seq = htons(1);
+            in_cksum(target->icp, gcc);
+            target->icp->icmp_cksum = __builtin_bswap16(target->icp->icmp_cksum);
+            sendto(pingSocket, (char*)target->outpack, gcc, 0, (struct sockaddr*)&target->to, (socklen_t)sizeof(struct sockaddr_in));
+            return;
+        }
         int cc = DEFDATALEN + ICMP_MINLEN;
         target->icp->icmp_seq++;
         in_cksum(target->icp, cc);

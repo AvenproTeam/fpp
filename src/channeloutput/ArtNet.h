@@ -43,6 +43,8 @@ public:
     // what sequenceNumber becomes once the prepared frame is sent (FrameSent())
     char pendingSequenceNumber = 1;
     bool sequencePending = false;
+    // Avenpro: ArtSync solo si el ajuste ArtNetSendSync = 1 (por defecto desactivado)
+    bool sendSync = false;
 
     sockaddr_in anAddress;
 
