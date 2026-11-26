@@ -1228,10 +1228,19 @@ int UDPOutput::SendMessages(unsigned int socketKey, SendSocketInfo* socketInfo, 
     // socket buffer is sized for the whole frame; hand everything over at once
     // and skip the drain waits, the qdisc clocks packets out at the target rate
     const bool paced = socketInfo->paced;
-    const int maxBatch = paced ? PACED_MSGS_PER_SENDMMSG : MSGS_PER_SENDMMSG;
+    // Avenpro: el socket compartido de Art-Net (puerto 6454, preventClose) lleva
+    // los universos de TODOS los controladores y tiene un buffer de 512 KB.
+    // Con el vaciado por buffer, flushBuffers() esperaba a que SIOCOUTQ bajara
+    // de 1 KB, cosa que casi nunca pasa en un socket compartido, y agotaba sus
+    // 50 iteraciones (~3 ms) cada 8 paquetes: cada frame de un controlador
+    // llegaba repartido en 13-27 ms (medido con espejo de puerto) en lugar de
+    // <1 ms como xLights. Para ese socket se entrega el frame entero de golpe,
+    // igual que en el camino con pacing.
+    const bool bulk = paced || socketInfo->preventClose;
+    const int maxBatch = bulk ? PACED_MSGS_PER_SENDMMSG : MSGS_PER_SENDMMSG;
 
     int outputCount = 0;
-    if (blockingOutput && !paced) {
+    if (blockingOutput && !bulk) {
         // Blocking mode only applies to unpaced sockets.  For paced sockets
         // the kernel throttling that blocking mode approximates is done
         // properly by the fq qdisc, and the per-packet 1ms SO_SNDTIMEO would
@@ -1260,7 +1269,7 @@ int UDPOutput::SendMessages(unsigned int socketKey, SendSocketInfo* socketInfo, 
         }
         if (outputCount != msgCount) {
 #ifndef PLATFORM_OSX
-            if (!paced) {
+            if (!bulk) {
                 flushBuffers(sendSocket, outputCount, msgCount);
             }
 #else
@@ -1273,7 +1282,7 @@ int UDPOutput::SendMessages(unsigned int socketKey, SendSocketInfo* socketInfo, 
             while (oc > 0) {
                 outputCount += oc;
 #ifndef PLATFORM_OSX
-                if (!paced) {
+                if (!bulk) {
                     flushBuffers(sendSocket, outputCount, msgCount);
                 }
 #else
