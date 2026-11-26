@@ -760,7 +760,20 @@ int UDPOutput::Init(Json::Value config) {
     // thread rather than in the first frame
     clearFQCache();
     if (pacingMbps > 0 || anyPerDestPacing) {
-        if (!anyEthernetHasFQ(outInterface)) {
+        // Avenpro: antes solo se instalaba fq si NINGUNA interfaz lo tenía.
+        // Con dos interfaces (eth0 = controladores con fq_codel, eth1 = gestión
+        // con fq) anyEthernetHasFQ() daba true por eth1, eth0 se quedaba sin fq
+        // y todos los controladores salían "not paced" sin ningún aviso.
+        // Ahora se comprueba cada interfaz con IPv4 y se instala fq donde falte.
+        bool missingFQ = false;
+        for (const auto& entry : std::filesystem::directory_iterator("/sys/class/net/")) {
+            std::string dev = entry.path().filename();
+            if (IsShowEthernetInterface(dev) && InterfaceHasRoutableIPv4(dev) && !interfaceHasFQ(dev)) {
+                missingFQ = true;
+                break;
+            }
+        }
+        if (missingFQ) {
             // fppinit only installs fq at boot; if the user enabled pacing
             // since then, install it now so the setting takes effect on the
             // fppd restart it advertises rather than silently needing a
